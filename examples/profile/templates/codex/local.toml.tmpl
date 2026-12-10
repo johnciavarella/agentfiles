@@ -1,0 +1,6 @@
+# Optional local model server: codex -c model_provider=local -m <model-id>
+[model_providers.local]
+name = "{{ENDPOINT:local.name}}"
+base_url = "{{ENDPOINT:local.llm_base_url}}"
+wire_api = "responses"
+http_headers = { "Authorization" = "Bearer {{ENDPOINT:local.key}}" }

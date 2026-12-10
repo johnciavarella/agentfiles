@@ -1,0 +1,12 @@
+# Gateway MCP server and model provider. Try the provider with:
+#   codex -c model_provider=gateway -m <model-id>
+# (Codex custom providers need an OpenAI Responses API endpoint.)
+[mcp_servers.gateway]
+url = "{{ENDPOINT:gateway.mcp_url}}"
+http_headers = { "Authorization" = "Bearer {{ENDPOINT:gateway.key}}", "X-Agent-Client" = "codex" }
+
+[model_providers.gateway]
+name = "{{ENDPOINT:gateway.name}}"
+base_url = "{{ENDPOINT:gateway.llm_base_url}}"
+wire_api = "responses"
+http_headers = { "Authorization" = "Bearer {{ENDPOINT:gateway.key}}" }

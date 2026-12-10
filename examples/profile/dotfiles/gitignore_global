@@ -1,0 +1,22 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# Linux
+*~
+.directory
+.Trash-*
+.nfs*
+
+# Editors
+*.swp
+*.swo
+.idea/
+.vscode/*.log
+
+# Agent harness local overrides
+**/.claude/settings.local.json

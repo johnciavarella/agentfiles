@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "gateway": {
+      "type": "http",
+      "url": "{{ENDPOINT:gateway.mcp_url}}",
+      "headers": {
+        "Authorization": "Bearer {{ENDPOINT:gateway.key}}",
+        "X-Agent-Client": "claude-code"
+      }
+    },
+    "example-local-mcp": {
+      "command": "{{HOME}}/.local/bin/example-local-mcp",
+      "args": []
+    }
+  }
+}

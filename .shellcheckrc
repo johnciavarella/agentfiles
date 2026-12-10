@@ -1,0 +1,2 @@
+# Scripts target bash 3.2+ (macOS /bin/bash) and bash 4/5 on Linux.
+shell=bash

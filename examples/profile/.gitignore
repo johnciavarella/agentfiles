@@ -1,0 +1,12 @@
+# Rendered secrets and machine-local state never belong in the profile repo.
+*.key
+*.pem
+*.p12
+.env
+.env.*
+secrets.json
+bws-token
+auth.json
+service.json
+.DS_Store
+*.agentfiles-bak.*

@@ -1,0 +1,21 @@
+# OS and editor junk
+.DS_Store
+._*
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.pyc
+
+# Never commit rendered secrets, backups or personal data into the engine repo
+*.key
+*.pem
+.env
+.env.*
+secrets.json
+bws-token
+*.agentfiles-bak.*

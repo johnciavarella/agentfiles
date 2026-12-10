@@ -1,0 +1,33 @@
+# Deep-merged into ~/.hermes/config.yaml by `agentfiles install`.
+# Keys not listed here (onboarding, _config_version, your own tweaks) stay local to each machine.
+model:
+  default: "example-model"
+  api_mode: chat_completions
+  provider: gateway
+  base_url: https://llm.example.com/v1
+  key_env: HERMES_CUSTOM_GATEWAY_API_KEY
+skills:
+  # Hermes reads the shared skill hub that agentfiles maintains.
+  external_dirs:
+    - ~/.agents/skills
+auth:
+  # Stop Hermes from borrowing (and using up) other CLIs' single-use OAuth refresh tokens.
+  adopt_external_logins: false
+providers:
+  gateway:
+    name: Example Gateway
+    base_url: https://llm.example.com/v1
+    discover_models: true
+    key_env: HERMES_CUSTOM_GATEWAY_API_KEY
+  local:
+    name: Local LLM
+    base_url: http://localhost:8000/v1
+    discover_models: true
+    key_env: HERMES_CUSTOM_LOCAL_API_KEY
+mcp_servers:
+  gateway:
+    url: https://mcp.example.com/mcp
+    headers:
+      Authorization: Bearer ${MCP_GATEWAY_API_KEY}
+      X-Agent-Client: hermes
+    enabled: true

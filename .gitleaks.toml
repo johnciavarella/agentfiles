@@ -1,0 +1,5 @@
+# gitleaks configuration: the default rule set, no exceptions.
+title = "agentfiles"
+
+[extend]
+useDefault = true

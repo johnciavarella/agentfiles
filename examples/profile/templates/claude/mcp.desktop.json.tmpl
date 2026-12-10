@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "gateway": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote@0.18.0",
+        "{{ENDPOINT:gateway.mcp_url}}",
+        "--header",
+        "Authorization:${GATEWAY_AUTH}",
+        "--header",
+        "X-Agent-Client:claude-desktop"
+      ],
+      "env": {
+        "GATEWAY_AUTH": "Bearer {{ENDPOINT:gateway.key}}"
+      }
+    },
+    "example-local-mcp": {
+      "command": "{{HOME}}/.local/bin/example-local-mcp",
+      "args": []
+    }
+  }
+}

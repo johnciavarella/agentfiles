@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "gateway": {
+      "url": "{{ENDPOINT:gateway.mcp_url}}",
+      "headers": {
+        "Authorization": "Bearer {{ENDPOINT:gateway.key}}",
+        "X-Agent-Client": "pi"
+      },
+      "lifecycle": "lazy",
+      "exposure": "direct"
+    }
+  }
+}

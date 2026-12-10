@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Engine repo pre-push: run the full publish gate against the push target.
+set -uo pipefail
+url="${2:-}"
+exec "$(git rev-parse --show-toplevel)/tools/publish-gate.sh" --remote-url "$url"

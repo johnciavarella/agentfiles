@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Engine repo pre-commit: the generic secret scan, plus the private denylist on staged changes.
+set -uo pipefail
+root="$(git rev-parse --show-toplevel)"
+"$root/hooks/pre-commit" || exit 1
+"$root/tools/publish-gate.sh" --staged || { echo "pre-commit: denylisted content staged (see above)"; exit 1; }

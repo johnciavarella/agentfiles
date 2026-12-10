@@ -1,0 +1,1335 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# agentfiles - share skills, MCP/provider configs and secrets across AI coding agents.
+# This file is the engine only: your data lives in a separate profile directory.
+# Run `agentfiles --help`. Works with macOS /bin/bash 3.2 and bash 4/5 on Linux.
+if [ -z "${BASH_VERSION:-}" ]; then exec /usr/bin/env bash "$0" "$@"; fi
+set -uo pipefail
+
+VERSION="0.1.0"
+TOOL="agentfiles"
+
+# Resolve the real script location (follows symlinks such as ~/.local/bin/agentfiles).
+_self="${BASH_SOURCE[0]}"
+while [ -L "$_self" ]; do
+  _dir="$(cd -P "$(dirname "$_self")" && pwd)"
+  _self="$(readlink "$_self")"
+  case "$_self" in /*) ;; *) _self="$_dir/$_self" ;; esac
+done
+ENGINE_DIR="$(cd -P "$(dirname "$_self")" && pwd)"
+SELF="$ENGINE_DIR/$(basename "$_self")"
+LIB="$ENGINE_DIR/lib/agentfiles.py"
+TS="$(date +%Y%m%d%H%M%S)"
+BAK_SUFFIX=".agentfiles-bak.$TS"
+BWS_VERSION="2.1.0"
+
+usage() {
+  cat <<'HELP'
+Usage: agentfiles <command> [options]
+
+Commands:
+  init --profile DIR   create a profile from the example (or adopt an existing one) and
+                       point this machine at it
+  validate             check profile.json, templates and paths
+  install              link static configs, skills and dotfiles (opt-in), seed settings,
+                       merge overlays, fetch skill sources, set up autosync (if enabled)
+  secrets              fetch secrets and merge them into each agent's config (0600)
+  setup                install, then secrets
+  status [--check]     read-only health report (--check: exit 1 on any warning)
+  pull [--log]         update the profile repo and auto-updating skill sources, then
+                       re-run install (what the autosync job runs)
+  adopt                move skills created inside an agent into the profile
+  capture              export OpenChamber / OpenCode-only settings into the profile
+  uninstall            remove links and the autosync job; restore backed-up files
+                       [--purge-secrets] also remove what `secrets` wrote
+                       [--purge-sources] also delete cloned skill sources
+  token set [--file]   store the Bitwarden access token (Keychain / secret-tool / file)
+  version              print the version
+
+Options:
+  --dry-run            show what would change without changing anything
+  --force              replace symlinks agentfiles does not own; skip the running-app
+                       check in `secrets`
+  --no-autosync        with install: do not install (and remove) the autosync job
+  --with-dotfiles      with install: link profile dotfiles even if not enabled
+  --quiet              print changes and warnings only
+
+Per-machine settings: ${XDG_CONFIG_HOME:-~/.config}/agentfiles/config
+Docs: README.md in the agentfiles checkout.
+HELP
+}
+
+# ---------------------------------------------------------------- output helpers
+WARNS=0
+out()   { printf '%-6s %s\n' "$1" "$2"; }
+ok()    { [ "$QUIET" = 1 ] || out "OK:" "$*"; }
+note()  { [ "$QUIET" = 1 ] || out "NOTE:" "$*"; }
+warn()  { WARNS=$((WARNS + 1)); out "WARN:" "$*"; }
+would() { out "WOULD:" "$*"; }
+die()   { out "ERROR:" "$*" >&2; exit 1; }
+hdr()   { [ "$QUIET" = 1 ] || printf '\n== %s\n' "$*"; }
+tildify() {
+  case "$1" in
+    "$HOME") printf '~' ;;
+    "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- python
+PYTHON=""
+find_python() {
+  local c
+  for c in "${AGENTFILES_PYTHON:-}" python3 /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+    [ -n "$c" ] || continue
+    command -v "$c" >/dev/null 2>&1 || continue
+    if "$c" -I -B -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+      PYTHON="$(command -v "$c")"
+      return 0
+    fi
+  done
+  return 1
+}
+require_python() {
+  [ -n "$PYTHON" ] && return 0
+  find_python || die "agentfiles needs Python 3.9+ (python3). macOS: xcode-select --install; Linux: install python3"
+  [ -f "$LIB" ] || die "missing $LIB (incomplete checkout?)"
+  local api
+  api="$("$PYTHON" -I -B "$LIB" api 2>/dev/null)" || die "cannot run $LIB with $PYTHON"
+  [ "$api" = 1 ] || die "lib/agentfiles.py API $api does not match this script (expected 1); update the checkout"
+}
+py() { "$PYTHON" -I -B "$LIB" "$@"; }
+
+# ---------------------------------------------------------------- plan (from profile.json)
+P_OS=""; P_SANDBOX=0; P_PROFILE=""; P_CFG=""; P_STATE=""; P_DATA=""; P_HUB=""
+P_AUTOSYNC=0; P_SCHED="none"; P_INTERVAL=15; P_LABEL=""; P_LOG=""; P_REMOTE="origin"; P_BRANCH="main"
+P_UPDATE_SOURCES=1; P_BACKEND="file"; P_CAPTURE_OC=""; P_CLAUDE_SKILLS=""; P_OC_SKILLS=""
+P_TOKEN_SERVICE="agentfiles-bws"; P_USER="${USER:-}"
+H_NAME=(); H_ON=(); H_DIR=()
+LINK_SRC=(); LINK_DST=(); LINK_OPT=(); LDIR_SRC=(); LDIR_DST=(); DOT_SRC=(); DOT_DST=()
+SEED_SRC=(); SEED_DST=(); SKS_NAME=(); SKS_ROOT=()
+SRC_NAME=(); SRC_URL=(); SRC_REF=(); SRC_SUB=(); SRC_DEST=(); SRC_UPD=()
+
+set_opt() {
+  case "$1" in
+    os) P_OS="$2" ;; sandbox) P_SANDBOX="$2" ;; profile) P_PROFILE="$2" ;; cfg_dir) P_CFG="$2" ;;
+    state_dir) P_STATE="$2" ;; data_dir) P_DATA="$2" ;; hub) P_HUB="$2" ;; autosync) P_AUTOSYNC="$2" ;;
+    scheduler) P_SCHED="$2" ;; interval) P_INTERVAL="$2" ;; label) P_LABEL="$2" ;; log) P_LOG="$2" ;;
+    remote) P_REMOTE="$2" ;; branch) P_BRANCH="$2" ;; update_sources) P_UPDATE_SOURCES="$2" ;;
+    backend) P_BACKEND="$2" ;; capture_opencode) P_CAPTURE_OC="$2" ;; claude_skills) P_CLAUDE_SKILLS="$2" ;;
+    opencode_skills) P_OC_SKILLS="$2" ;; token_service) P_TOKEN_SERVICE="$2" ;; user) P_USER="$2" ;;
+  esac
+}
+
+load_plan() {
+  local plan kind a b c d e f
+  plan="$(py plan)" || exit 1
+  H_NAME=(); H_ON=(); H_DIR=(); LINK_SRC=(); LINK_DST=(); LINK_OPT=(); LDIR_SRC=(); LDIR_DST=()
+  DOT_SRC=(); DOT_DST=(); SEED_SRC=(); SEED_DST=(); SKS_NAME=(); SKS_ROOT=()
+  SRC_NAME=(); SRC_URL=(); SRC_REF=(); SRC_SUB=(); SRC_DEST=(); SRC_UPD=()
+  while IFS=$'\t' read -r kind a b c d e f; do
+    [ "${a:-}" = "-" ] && a=""; [ "${b:-}" = "-" ] && b=""; [ "${c:-}" = "-" ] && c=""
+    [ "${d:-}" = "-" ] && d=""; [ "${e:-}" = "-" ] && e=""; [ "${f:-}" = "-" ] && f=""
+    case "$kind" in
+      opt)      set_opt "$a" "$b" ;;
+      harness)  H_NAME+=("$a"); H_ON+=("$b"); H_DIR+=("$c") ;;
+      link)     LINK_SRC+=("$a"); LINK_DST+=("$b"); LINK_OPT+=("$c") ;;
+      linkdir)  LDIR_SRC+=("$a"); LDIR_DST+=("$b") ;;
+      dotfile)  DOT_SRC+=("$a"); DOT_DST+=("$b") ;;
+      seed)     SEED_SRC+=("$a"); SEED_DST+=("$b") ;;
+      skillsrc) SKS_NAME+=("$a"); SKS_ROOT+=("$b") ;;
+      source)   SRC_NAME+=("$a"); SRC_URL+=("$b"); SRC_REF+=("$c"); SRC_SUB+=("$d"); SRC_DEST+=("$e"); SRC_UPD+=("$f") ;;
+    esac
+  done <<EOF
+$plan
+EOF
+  [ -n "$P_PROFILE" ] || die "profile plan is incomplete"
+}
+
+harness_on() {
+  local i=0
+  while [ "$i" -lt "${#H_NAME[@]}" ]; do
+    if [ "${H_NAME[$i]}" = "$1" ]; then [ "${H_ON[$i]}" = 1 ]; return; fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------- manifest (for uninstall)
+manifest_add() {
+  [ "$DRY" = 1 ] && return 0
+  mkdir -p "$P_STATE"
+  printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$P_STATE/manifest.tsv"
+}
+
+# ---------------------------------------------------------------- linking
+is_ours_target() {
+  # 0 if a symlink target points into something agentfiles manages (profile or a skill source).
+  local t="$1" i=0
+  case "$t" in "$P_PROFILE"/*|"$P_DATA/sources/"*) return 0 ;; esac
+  while [ "$i" -lt "${#SKS_ROOT[@]}" ]; do
+    case "$t" in "${SKS_ROOT[$i]}"/*) return 0 ;; esac
+    i=$((i + 1))
+  done
+  return 1
+}
+
+link_item() {  # src dst
+  local src="$1" dst="$2" cur bak
+  if [ ! -e "$src" ]; then out "SKIP:" "missing source $(tildify "$src")"; return 0; fi
+  if [ -L "$dst" ]; then
+    cur="$(readlink "$dst")"
+    if [ "$cur" = "$src" ]; then ok "$(tildify "$dst")"; return 0; fi
+    if ! is_ours_target "$cur" && [ "$FORCE" != 1 ]; then
+      warn "$(tildify "$dst") is a symlink to $(tildify "$cur") that agentfiles does not own - left alone (use --force to replace)"
+      return 0
+    fi
+  fi
+  if [ "$DRY" = 1 ]; then
+    if [ -e "$dst" ] || [ -L "$dst" ]; then would "back up $(tildify "$dst"), then link it to $(tildify "$src")"
+    else would "link $(tildify "$dst") -> $(tildify "$src")"; fi
+    return 0
+  fi
+  mkdir -p "$(dirname "$dst")"
+  if [ -L "$dst" ] && is_ours_target "$(readlink "$dst")"; then
+    rm "$dst"
+  elif [ -e "$dst" ] || [ -L "$dst" ]; then
+    bak="$dst$BAK_SUFFIX"
+    mv "$dst" "$bak"
+    manifest_add bak "$dst" "$bak"
+    out "BAK:" "$(tildify "$dst") -> $(tildify "$bak")"
+  fi
+  ln -s "$src" "$dst"
+  manifest_add link "$dst" "$src"
+  out "LINK:" "$(tildify "$dst") -> $(tildify "$src")"
+}
+
+prune_dangling_into() {  # dir prefix: remove broken symlinks in dir that pointed under prefix
+  local dir="$1" prefix="$2" link target
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+  for link in "$dir"/*; do
+    [ -L "$link" ] || continue
+    [ -e "$link" ] && continue
+    target="$(readlink "$link")"
+    case "$target" in
+      "$prefix"*)
+        if [ "$DRY" = 1 ]; then would "remove broken link $(tildify "$link")"
+        else rm "$link"; out "PRUNE:" "$(tildify "$link") (target gone)"; fi ;;
+    esac
+  done
+  return 0
+}
+
+link_dir_items() {  # src_dir dst_dir: link every (non-hidden) entry of src_dir into dst_dir
+  local src="$1" dst="$2" item
+  if [ ! -d "$src" ]; then out "SKIP:" "missing source dir $(tildify "$src")"; return 0; fi
+  if [ -L "$dst" ]; then warn "$(tildify "$dst") is a symlink; expected a real directory - left alone"; return 0; fi
+  for item in "$src"/*; do
+    [ -e "$item" ] || continue
+    link_item "$item" "$dst/$(basename "$item")"
+  done
+  prune_dangling_into "$dst" "$src/"
+}
+
+seed_once() {  # src dst: copy once if the app has no settings yet; never overwrite
+  local src="$1" dst="$2"
+  if [ -e "$dst" ] || [ -L "$dst" ]; then ok "$(tildify "$dst") (local file; not managed after seeding)"; return 0; fi
+  if [ ! -f "$src" ]; then out "SKIP:" "missing seed $(tildify "$src")"; return 0; fi
+  if [ "$DRY" = 1 ]; then would "seed $(tildify "$dst") from $(tildify "$src")"; return 0; fi
+  mkdir -p "$(dirname "$dst")"
+  cp "$src" "$dst"
+  manifest_add seed "$dst" "$src"
+  out "SEED:" "$(tildify "$dst") <- $(tildify "$src")"
+}
+
+# ---------------------------------------------------------------- skills
+SK_NAME=(); SK_SRC=(); SK_SHADOW=()
+compute_skills() {
+  # First source wins on name collisions (the profile's own skills/ comes first).
+  SK_NAME=(); SK_SRC=(); SK_SHADOW=()
+  local i=0 root s name seen=$'\n'
+  while [ "$i" -lt "${#SKS_ROOT[@]}" ]; do
+    root="${SKS_ROOT[$i]}"
+    if [ -d "$root" ]; then
+      for s in "$root"/*; do
+        if [ ! -d "$s" ] || [ ! -f "$s/SKILL.md" ]; then continue; fi
+        name="$(basename "$s")"
+        case "$seen" in
+          *$'\n'"$name"$'\n'*) SK_SHADOW+=("$name (from ${SKS_NAME[$i]})"); continue ;;
+        esac
+        seen="$seen$name"$'\n'
+        SK_NAME+=("$name"); SK_SRC+=("$s")
+      done
+    fi
+    i=$((i + 1))
+  done
+}
+
+skill_src_for() {  # name -> prints desired source path (or nothing)
+  local i=0
+  while [ "$i" -lt "${#SK_NAME[@]}" ]; do
+    if [ "${SK_NAME[$i]}" = "$1" ]; then printf '%s' "${SK_SRC[$i]}"; return 0; fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
+ensure_real_dir() {
+  local dir="$1"
+  if [ -L "$dir" ]; then
+    warn "$(tildify "$dir") is a symlink; agentfiles needs a real directory there (move it aside, then re-run install)"
+    return 1
+  fi
+  if [ ! -d "$dir" ]; then
+    if [ "$DRY" = 1 ]; then would "create $(tildify "$dir")"; return 1; fi
+    mkdir -p "$dir"
+  fi
+  return 0
+}
+
+link_managed_skill() {  # src dst
+  local src="$1" dst="$2" cur bk
+  if [ -L "$dst" ]; then
+    cur="$(readlink "$dst")"
+    if [ "$cur" = "$src" ]; then ok "$(tildify "$dst")"; return 0; fi
+    if ! is_ours_target "$cur" && [ "$FORCE" != 1 ]; then
+      warn "$(tildify "$dst") is a symlink to $(tildify "$cur") that agentfiles does not own - left alone (use --force to replace)"
+      return 0
+    fi
+    if [ "$DRY" = 1 ]; then would "relink $(tildify "$dst") -> $(tildify "$src")"; return 0; fi
+    rm "$dst"
+  elif [ -d "$dst" ]; then
+    if diff -rq "$src" "$dst" >/dev/null 2>&1; then
+      if [ "$DRY" = 1 ]; then would "replace identical local copy $(tildify "$dst") with a link"; return 0; fi
+      bk="$P_STATE/backups/skills"
+      mkdir -p "$bk"
+      mv "$dst" "$bk/$(basename "$dst").$TS"
+      manifest_add bak "$dst" "$bk/$(basename "$dst").$TS"
+      out "BAK:" "identical local copy $(tildify "$dst") -> $(tildify "$bk")/"
+    else
+      warn "$(tildify "$dst") is a local copy that differs from $(tildify "$src") - not replaced (merge by hand or run: agentfiles adopt)"
+      return 0
+    fi
+  elif [ -e "$dst" ]; then
+    warn "$(tildify "$dst") is a file, not a skill folder - left alone"
+    return 0
+  elif [ "$DRY" = 1 ]; then
+    would "link $(tildify "$dst") -> $(tildify "$src")"
+    return 0
+  fi
+  ln -s "$src" "$dst"
+  manifest_add link "$dst" "$src"
+  out "LINK:" "$(tildify "$dst") -> $(tildify "$src")"
+}
+
+prune_managed_skill_links() {  # dir: drop our links that are broken or no longer desired
+  local dir="$1" link target name want
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+  for link in "$dir"/*; do
+    [ -L "$link" ] || continue
+    target="$(readlink "$link")"
+    is_ours_target "$target" || continue
+    name="$(basename "$link")"
+    want="$(skill_src_for "$name" || true)"
+    if [ ! -e "$link" ] || [ -z "$want" ]; then
+      if [ "$DRY" = 1 ]; then would "remove stale skill link $(tildify "$link")"
+      else rm "$link"; out "PRUNE:" "$(tildify "$link") (no longer provided by the profile)"; fi
+    fi
+  done
+  return 0
+}
+
+has_claude_synced_skill() {
+  local name="$1" root="$P_CLAUDE_SKILLS/synced" b
+  [ -n "$P_CLAUDE_SKILLS" ] || return 1
+  [ -f "$root/$name/SKILL.md" ] && return 0
+  for b in "$root"/*/"$name"; do
+    [ -f "$b/SKILL.md" ] && return 0
+  done
+  return 1
+}
+
+link_opencode_skills() {
+  local oc="$P_OC_SKILLS" hub="$P_HUB" cur
+  [ -n "$oc" ] || return 0
+  if [ -L "$oc" ]; then
+    cur="$(readlink "$oc")"
+    if [ "$cur" = "$hub" ]; then ok "$(tildify "$oc") -> $(tildify "$hub")"; return 0; fi
+    if [ "$FORCE" != 1 ]; then
+      warn "$(tildify "$oc") is a symlink to $(tildify "$cur") - left alone (use --force to point it at $(tildify "$hub"))"
+      return 0
+    fi
+    if [ "$DRY" = 1 ]; then would "relink $(tildify "$oc") -> $(tildify "$hub")"; return 0; fi
+    rm "$oc"
+  elif [ -d "$oc" ]; then
+    rm -f "$oc/.DS_Store" 2>/dev/null || true
+    if [ -n "$(ls -A "$oc" 2>/dev/null)" ]; then
+      warn "$(tildify "$oc") has local entries - run: agentfiles adopt (or move them), then agentfiles install"
+      return 0
+    fi
+    if [ "$DRY" = 1 ]; then would "replace empty $(tildify "$oc") with a link to $(tildify "$hub")"; return 0; fi
+    rmdir "$oc"
+  elif [ "$DRY" = 1 ]; then
+    would "link $(tildify "$oc") -> $(tildify "$hub")"; return 0
+  fi
+  mkdir -p "$(dirname "$oc")"
+  ln -s "$hub" "$oc"
+  manifest_add link "$oc" "$hub"
+  out "LINK:" "$(tildify "$oc") -> $(tildify "$hub")"
+}
+
+sync_skills() {
+  compute_skills
+  local i=0 name
+  if ensure_real_dir "$P_HUB"; then
+    while [ "$i" -lt "${#SK_NAME[@]}" ]; do
+      link_managed_skill "${SK_SRC[$i]}" "$P_HUB/${SK_NAME[$i]}"
+      i=$((i + 1))
+    done
+    prune_managed_skill_links "$P_HUB"
+  fi
+  link_opencode_skills
+  if [ -n "$P_CLAUDE_SKILLS" ] && ensure_real_dir "$P_CLAUDE_SKILLS"; then
+    i=0
+    while [ "$i" -lt "${#SK_NAME[@]}" ]; do
+      name="${SK_NAME[$i]}"
+      if has_claude_synced_skill "$name"; then
+        warn "skill '$name' also exists in $(tildify "$P_CLAUDE_SKILLS/synced") - skipped for Claude Code to avoid loading it twice"
+      else
+        link_managed_skill "${SK_SRC[$i]}" "$P_CLAUDE_SKILLS/$name"
+      fi
+      i=$((i + 1))
+    done
+    prune_managed_skill_links "$P_CLAUDE_SKILLS"
+  fi
+  i=0
+  while [ "$i" -lt "${#SK_SHADOW[@]}" ]; do
+    note "skill ${SK_SHADOW[$i]} is shadowed by an earlier source"
+    i=$((i + 1))
+  done
+}
+
+# ---------------------------------------------------------------- git skill sources
+git_src() { GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1 git -c protocol.ext.allow=never "$@"; }
+
+lock_get() {  # name field(2=url 3=ref 4=sha)
+  local f="$P_STATE/sources.lock"
+  [ -f "$f" ] || return 0
+  awk -F '\t' -v n="$1" -v k="$2" '$1 == n { v = $k } END { if (v != "") print v }' "$f"
+}
+lock_set() {  # name url ref sha
+  local f="$P_STATE/sources.lock" tmp
+  mkdir -p "$P_STATE"
+  tmp="$f.tmp.$$"
+  { [ -f "$f" ] && awk -F '\t' -v n="$1" '$1 != n' "$f"; printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4"; } > "$tmp"
+  mv "$tmp" "$f"
+}
+
+source_fetch() {  # i: fetch the configured ref into the clone and check it out (detached)
+  local i="$1" name dest url ref old new target
+  name="${SRC_NAME[$i]}"; dest="${SRC_DEST[$i]}"; url="${SRC_URL[$i]}"; ref="${SRC_REF[$i]}"
+  old="$(git -C "$dest" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null || true)"
+  if git_src -C "$dest" fetch -q --depth 1 origin "$ref" 2>/dev/null; then
+    target="$(git -C "$dest" rev-parse -q --verify 'FETCH_HEAD^{commit}' 2>/dev/null || true)"
+  elif git_src -C "$dest" fetch -q --tags origin 2>/dev/null; then
+    target="$(git -C "$dest" rev-parse -q --verify "origin/$ref^{commit}" 2>/dev/null \
+      || git -C "$dest" rev-parse -q --verify "$ref^{commit}" 2>/dev/null || true)"
+  else
+    warn "skill source '$name': cannot fetch $url ($ref) - offline or no access?"
+    return 1
+  fi
+  if [ -z "$target" ]; then warn "skill source '$name': ref '$ref' not found in $url"; return 1; fi
+  git -C "$dest" -c advice.detachedHead=false checkout -q --detach "$target" 2>/dev/null \
+    || { warn "skill source '$name': checkout of $ref failed"; return 1; }
+  new="$(git -C "$dest" rev-parse HEAD)"
+  lock_set "$name" "$url" "$ref" "$new"
+  if [ "$old" != "$new" ]; then
+    out "SOURCE:" "$name at ${new:0:12} ($ref)"
+    SOURCES_CHANGED=1
+  fi
+  return 0
+}
+
+SOURCES_CHANGED=0
+source_sync() {  # i mode(ensure|pull)
+  local i="$1" mode="$2" name url ref dest upd cur_url locked need=0
+  name="${SRC_NAME[$i]}"; url="${SRC_URL[$i]}"; ref="${SRC_REF[$i]}"; dest="${SRC_DEST[$i]}"; upd="${SRC_UPD[$i]}"
+  if [ ! -d "$dest/.git" ]; then
+    if [ "$DRY" = 1 ]; then would "clone skill source '$name' ($url @ $ref) into $(tildify "$dest")"; return 0; fi
+    mkdir -p "$dest"
+    if ! { git -C "$dest" init -q && git -C "$dest" remote add origin "$url"; }; then
+      warn "skill source '$name': git init failed"; return 0
+    fi
+    source_fetch "$i" || true
+    return 0
+  fi
+  cur_url="$(git -C "$dest" remote get-url origin 2>/dev/null || true)"
+  if [ "$cur_url" != "$url" ]; then
+    if [ "$DRY" = 1 ]; then would "re-clone skill source '$name' (URL changed)"; return 0; fi
+    mkdir -p "$P_STATE/backups/sources"
+    mv "$dest" "$P_STATE/backups/sources/$name.$TS"
+    note "skill source '$name' URL changed; old clone moved to $(tildify "$P_STATE/backups/sources")/"
+    source_sync "$i" "$mode"
+    return 0
+  fi
+  locked="$(lock_get "$name" 3)"
+  [ "$locked" != "$ref" ] && need=1
+  [ "$upd" = auto ] && [ "$mode" = pull ] && need=1
+  [ -z "$(git -C "$dest" rev-parse -q --verify HEAD 2>/dev/null || true)" ] && need=1
+  if [ "$need" = 0 ]; then
+    ok "skill source '$name' at $(git -C "$dest" rev-parse --short=12 HEAD 2>/dev/null) ($ref)"
+    return 0
+  fi
+  if [ -n "$(git -C "$dest" status --porcelain 2>/dev/null)" ]; then
+    warn "skill source '$name' has local changes in $(tildify "$dest") - not updated"
+    return 0
+  fi
+  if [ "$DRY" = 1 ]; then would "update skill source '$name' to $ref"; return 0; fi
+  source_fetch "$i" || true
+}
+
+sync_sources() {  # mode
+  local i=0
+  while [ "$i" -lt "${#SRC_NAME[@]}" ]; do
+    if [ "$1" = ensure ] || [ "${SRC_UPD[$i]}" = auto ]; then source_sync "$i" "$1"; fi
+    i=$((i + 1))
+  done
+  # Drop clones of sources that were removed from the profile (kept as a backup).
+  local d n keep
+  [ -d "$P_DATA/sources" ] || return 0
+  for d in "$P_DATA/sources"/*; do
+    [ -d "$d" ] || continue
+    n="$(basename "$d")"; keep=0; i=0
+    while [ "$i" -lt "${#SRC_NAME[@]}" ]; do [ "${SRC_NAME[$i]}" = "$n" ] && keep=1; i=$((i + 1)); done
+    [ "$keep" = 1 ] && continue
+    if [ "$DRY" = 1 ]; then would "retire skill source clone $(tildify "$d") (no longer in the profile)"; continue; fi
+    mkdir -p "$P_STATE/backups/sources"
+    mv "$d" "$P_STATE/backups/sources/$n.$TS"
+    note "skill source '$n' is no longer in the profile; clone moved to $(tildify "$P_STATE/backups/sources")/"
+  done
+}
+
+# ---------------------------------------------------------------- platform: notify, apps, bws
+notify() {
+  local msg="$1"
+  printf '[%s] ALERT: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$msg"
+  [ "$P_SANDBOX" = 1 ] && return 0
+  case "$P_OS" in
+    darwin)
+      command -v osascript >/dev/null 2>&1 && osascript -e 'on run argv' \
+        -e 'display notification (item 1 of argv) with title "agentfiles"' -e 'end run' -- "$msg" >/dev/null 2>&1 ;;
+    linux)
+      if command -v notify-send >/dev/null 2>&1 \
+         && { [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+        notify-send -a agentfiles agentfiles "$msg" >/dev/null 2>&1
+      fi ;;
+  esac
+  return 0
+}
+
+RUNNING=""
+apps_running() {
+  RUNNING=""
+  [ "$P_SANDBOX" = 1 ] && return 1
+  if ! command -v pgrep >/dev/null 2>&1; then
+    warn "pgrep not found; cannot check whether agent apps are running"
+    return 1
+  fi
+  if harness_on claude-desktop; then
+    case "$P_OS" in
+      darwin) pgrep -x Claude >/dev/null 2>&1 && RUNNING="$RUNNING Claude-Desktop" ;;
+      linux)  pgrep -x claude-desktop >/dev/null 2>&1 && RUNNING="$RUNNING Claude-Desktop" ;;
+    esac
+  fi
+  if harness_on claude-code; then
+    pgrep -x claude >/dev/null 2>&1 && RUNNING="$RUNNING Claude-Code"
+  fi
+  [ -n "$RUNNING" ]
+}
+
+bws_sha256() {  # pinned checksums for the default bws version (from Bitwarden's release)
+  case "$1" in
+    bws-aarch64-apple-darwin-2.1.0.zip)       echo 9cb1c1c6e6164d83b2e339883ba02b4cbb37188ce9a484b1ce8249443163e066 ;;
+    bws-x86_64-apple-darwin-2.1.0.zip)        echo 6f626b3971368902af1b9847c02791a1b4666969d7561e2047681cded7997537 ;;
+    bws-aarch64-unknown-linux-gnu-2.1.0.zip)  echo 18253757286e119d450133a87eb463bf8c1ce418ce24c834f4f250d60cba6f9e ;;
+    bws-x86_64-unknown-linux-gnu-2.1.0.zip)   echo ba8233c3a4aee5d43e3c73bbd04d99e9bc5aba13bbbfd06d89b073abe732b860 ;;
+    bws-aarch64-unknown-linux-musl-2.1.0.zip) echo eb0f1ae61d1c3b74244d2841233276e05c77e8be4da197ed90fc6248387005e1 ;;
+    bws-x86_64-unknown-linux-musl-2.1.0.zip)  echo f59ee150e42b82128d437087e9bac920053c6bfddcb960d20ce9386e5ac9bba6 ;;
+    *) return 1 ;;
+  esac
+}
+
+find_bws() {
+  local d
+  command -v bws 2>/dev/null && return 0
+  for d in "$HOME/.local/bin" "$HOME/.cargo/bin" /opt/homebrew/bin /usr/local/bin "$HOME/bin" /home/linuxbrew/.linuxbrew/bin; do
+    [ -x "$d/bws" ] && { printf '%s\n' "$d/bws"; return 0; }
+  done
+  return 1
+}
+
+ensure_bws() {
+  [ "$P_BACKEND" = bws ] || return 0
+  local found plat arch asset sum tmp actual
+  if found="$(find_bws)"; then ok "bws: $(tildify "$found")"; return 0; fi
+  [ "${AGENTFILES_FROM_SYNC:-0}" = 1 ] && return 0
+  case "$P_OS" in
+    darwin) plat=apple-darwin ;;
+    linux)
+      plat=unknown-linux-gnu
+      if grep -qi musl <<< "$(ldd --version 2>&1)"; then plat=unknown-linux-musl; fi ;;
+    *) warn "no bws build for $P_OS - install bws yourself"; return 0 ;;
+  esac
+  case "$(uname -m)" in
+    arm64|aarch64) arch=aarch64 ;;
+    x86_64|amd64) arch=x86_64 ;;
+    *) warn "no bws build for CPU $(uname -m) - install bws yourself"; return 0 ;;
+  esac
+  asset="bws-$arch-$plat-$BWS_VERSION.zip"
+  sum="$(bws_sha256 "$asset")" || { warn "no pinned checksum for $asset - install bws yourself"; return 0; }
+  if [ "$DRY" = 1 ]; then would "download $asset and install it to ~/.local/bin/bws (SHA-256 pinned)"; return 0; fi
+  command -v curl >/dev/null 2>&1 || { warn "curl not found; cannot download bws"; return 0; }
+  tmp="$(mktemp -d)"
+  if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 2 \
+       "https://github.com/bitwarden/sdk-sm/releases/download/bws-v$BWS_VERSION/$asset" -o "$tmp/bws.zip"; then
+    rm -rf "$tmp"; warn "could not download bws (offline?) - re-run install before secrets"; return 0
+  fi
+  actual="$(py sha256 "$tmp/bws.zip")"
+  if [ "$actual" != "$sum" ]; then
+    rm -rf "$tmp"; die "bws download failed its SHA-256 check (expected $sum, got $actual) - NOT installed"
+  fi
+  py unzip-one "$tmp/bws.zip" bws "$HOME/.local/bin/bws" || { rm -rf "$tmp"; die "could not unpack bws"; }
+  rm -rf "$tmp"
+  out "WROTE:" "$(tildify "$HOME/.local/bin/bws") $BWS_VERSION (SHA-256 verified)"
+}
+
+# ---------------------------------------------------------------- scheduler (autosync)
+bash_bin() { if [ -x /bin/bash ]; then printf '/bin/bash'; else command -v bash; fi; }
+SCHED_FILE() { printf '%s/scheduler' "$P_STATE"; }
+
+systemd_user_ok() { command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; }
+
+sched_record() { [ "$DRY" = 1 ] && return 0; mkdir -p "$P_STATE"; printf '%s\t%s\n' "$1" "$2" > "$(SCHED_FILE)"; }
+
+sched_launchd() {
+  local plist="$HOME/Library/LaunchAgents/$P_LABEL.plist" desired
+  desired="$(py sched-render launchd --label "$P_LABEL" --interval "$P_INTERVAL" --program "$SELF" \
+             --bash "$(bash_bin)" --log "$P_LOG")" || { warn "could not render the LaunchAgent"; return 0; }
+  if [ -f "$plist" ] && [ "$(cat "$plist")" = "$desired" ] && launchctl print "gui/$(id -u)/$P_LABEL" >/dev/null 2>&1; then
+    ok "LaunchAgent $P_LABEL (every $P_INTERVAL min)"; sched_record launchd "$P_LABEL"; return 0
+  fi
+  if [ "$DRY" = 1 ]; then would "install LaunchAgent $P_LABEL (every $P_INTERVAL min)"; return 0; fi
+  mkdir -p "$(dirname "$plist")" "$(dirname "$P_LOG")"
+  printf '%s\n' "$desired" > "$plist"
+  if command -v plutil >/dev/null 2>&1 && ! plutil -lint "$plist" >/dev/null 2>&1; then
+    warn "generated plist failed plutil -lint: $(tildify "$plist")"; return 0
+  fi
+  launchctl bootout "gui/$(id -u)/$P_LABEL" >/dev/null 2>&1 || true
+  if launchctl bootstrap "gui/$(id -u)" "$plist" 2>/dev/null || launchctl load "$plist" 2>/dev/null; then
+    out "WROTE:" "LaunchAgent $P_LABEL (every $P_INTERVAL min; log $(tildify "$P_LOG"))"
+  else
+    warn "could not load LaunchAgent $P_LABEL"
+  fi
+  sched_record launchd "$P_LABEL"
+}
+
+sched_systemd() {
+  local dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user" svc timer cur_svc="" cur_timer=""
+  svc="$(py sched-render systemd-service --label "$P_LABEL" --interval "$P_INTERVAL" --program "$SELF" \
+         --bash "$(bash_bin)" --log "$P_LOG")" || return 1
+  timer="$(py sched-render systemd-timer --label "$P_LABEL" --interval "$P_INTERVAL" --program "$SELF" \
+           --bash "$(bash_bin)" --log "$P_LOG")" || return 1
+  [ -f "$dir/$TOOL-pull.service" ] && cur_svc="$(cat "$dir/$TOOL-pull.service")"
+  [ -f "$dir/$TOOL-pull.timer" ] && cur_timer="$(cat "$dir/$TOOL-pull.timer")"
+  if [ "$cur_svc" = "$svc" ] && [ "$cur_timer" = "$timer" ] \
+     && systemctl --user is-enabled "$TOOL-pull.timer" >/dev/null 2>&1; then
+    ok "systemd user timer $TOOL-pull.timer (every $P_INTERVAL min)"; sched_record systemd "$TOOL-pull.timer"; return 0
+  fi
+  if [ "$DRY" = 1 ]; then would "install systemd user timer $TOOL-pull.timer (every $P_INTERVAL min)"; return 0; fi
+  mkdir -p "$dir"
+  printf '%s\n' "$svc" > "$dir/$TOOL-pull.service"
+  printf '%s\n' "$timer" > "$dir/$TOOL-pull.timer"
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  if systemctl --user enable --now "$TOOL-pull.timer" >/dev/null 2>&1; then
+    out "WROTE:" "systemd user timer $TOOL-pull.timer (every $P_INTERVAL min; log $(tildify "$P_LOG"))"
+  else
+    warn "could not enable $TOOL-pull.timer (see: systemctl --user status $TOOL-pull.timer)"
+  fi
+  if command -v loginctl >/dev/null 2>&1 \
+     && [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]; then
+    note "user timers stop when you log out; to keep autosync running: loginctl enable-linger $(id -un)"
+  fi
+  sched_record systemd "$TOOL-pull.timer"
+}
+
+sched_cron() {
+  local line current filtered new
+  line="$(py sched-render cron --label "$P_LABEL" --interval "$P_INTERVAL" --program "$SELF" \
+          --bash "$(bash_bin)" --log "$P_LOG")" || return 1
+  current="$(crontab -l 2>/dev/null || true)"
+  filtered="$(printf '%s\n' "$current" | grep -v "# $TOOL-pull\$" || true)"
+  if [ -n "$filtered" ]; then new="$filtered"$'\n'"$line"; else new="$line"; fi
+  if [ "$current" = "$new" ]; then ok "cron entry ($TOOL-pull, every $P_INTERVAL min)"; sched_record cron "$TOOL-pull"; return 0; fi
+  if [ "$DRY" = 1 ]; then would "install a crontab entry tagged '# $TOOL-pull'"; return 0; fi
+  if printf '%s\n' "$new" | crontab -; then
+    out "WROTE:" "crontab entry '# $TOOL-pull' (every $P_INTERVAL min)"
+    sched_record cron "$TOOL-pull"
+  else
+    warn "could not update the crontab"
+  fi
+}
+
+sched_remove() {
+  local f kind id plist current
+  f="$(SCHED_FILE)"
+  [ -f "$f" ] || return 0
+  IFS=$'\t' read -r kind id < "$f" || true
+  if [ "$DRY" = 1 ]; then would "remove autosync job ($kind $id)"; return 0; fi
+  case "$kind" in
+    launchd)
+      plist="$HOME/Library/LaunchAgents/$id.plist"
+      launchctl bootout "gui/$(id -u)/$id" >/dev/null 2>&1 || true
+      rm -f "$plist" ;;
+    systemd)
+      systemctl --user disable --now "$id" >/dev/null 2>&1 || true
+      rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$TOOL-pull.service" \
+            "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$TOOL-pull.timer"
+      systemctl --user daemon-reload >/dev/null 2>&1 || true ;;
+    cron)
+      current="$(crontab -l 2>/dev/null || true)"
+      printf '%s\n' "$current" | grep -v "# $TOOL-pull\$" | crontab - 2>/dev/null || true ;;
+  esac
+  rm -f "$f"
+  out "REMOVED:" "autosync job ($kind $id)"
+}
+
+sched_apply() {
+  [ "${AGENTFILES_FROM_SYNC:-0}" = 1 ] && return 0
+  if [ "$P_SANDBOX" = 1 ]; then out "SKIP:" "autosync job (sandbox HOME: never touches launchd/systemd/cron)"; return 0; fi
+  if [ "$P_AUTOSYNC" != 1 ]; then
+    sched_remove
+    ok "autosync off (enable with autosync.enabled in profile.json)"
+    return 0
+  fi
+  if ! git -C "$P_PROFILE" remote get-url "$P_REMOTE" >/dev/null 2>&1; then
+    note "autosync is on but the profile has no git remote '$P_REMOTE' yet - nothing to pull until you add one"
+  fi
+  case "$P_SCHED" in
+    launchd) sched_launchd ;;
+    systemd) if systemd_user_ok; then sched_systemd; else warn "systemd --user is not available here"; fi ;;
+    cron) if command -v crontab >/dev/null 2>&1; then sched_cron; else warn "crontab is not available here"; fi ;;
+    systemd-or-cron)
+      if systemd_user_ok; then sched_systemd
+      elif command -v crontab >/dev/null 2>&1; then sched_cron
+      else warn "autosync unavailable: no systemd --user and no crontab on this system"; fi ;;
+    none) sched_remove ;;
+    *) warn "unknown scheduler '$P_SCHED'" ;;
+  esac
+}
+
+sched_status() {
+  local f kind id
+  if [ -e "$P_CFG/sync-paused" ]; then warn "autosync paused ($(tildify "$P_CFG/sync-paused") exists)"; fi
+  f="$(SCHED_FILE)"
+  if [ ! -f "$f" ]; then
+    if [ "$P_AUTOSYNC" = 1 ] && [ "$P_SANDBOX" != 1 ]; then warn "autosync enabled but no job installed - run: agentfiles install"
+    else ok "autosync off"; fi
+    return 0
+  fi
+  IFS=$'\t' read -r kind id < "$f" || true
+  case "$kind" in
+    launchd) if launchctl print "gui/$(id -u)/$id" >/dev/null 2>&1; then ok "LaunchAgent $id loaded"
+             else warn "LaunchAgent $id not loaded - run: agentfiles install"; fi ;;
+    systemd) if systemctl --user is-active "$id" >/dev/null 2>&1; then ok "systemd user timer $id active"
+             else warn "systemd user timer $id not active - run: agentfiles install"; fi ;;
+    cron)    if grep -q "# $TOOL-pull\$" <<< "$(crontab -l 2>/dev/null)"; then ok "cron entry present"
+             else warn "cron entry missing - run: agentfiles install"; fi ;;
+  esac
+  if [ -f "$P_LOG" ]; then
+    printf '       last: %s\n' "$(tail -n 1 "$P_LOG")"
+    if grep -q ALERT <<< "$(tail -n 20 "$P_LOG")"; then warn "recent alert in $(tildify "$P_LOG"): $(grep ALERT "$P_LOG" | tail -n 1)"; fi
+  fi
+}
+
+# ---------------------------------------------------------------- commands
+cmd_init() {
+  require_python
+  [ -n "$INIT_PROFILE" ] || die "usage: agentfiles init --profile DIR"
+  local args=(--profile "$INIT_PROFILE")
+  [ "$FORCE" = 1 ] && args+=(--force)
+  [ "$DRY" = 1 ] && args+=(--dry-run)
+  py init "${args[@]}" || exit 1
+  [ "$DRY" = 1 ] && return 0
+  cat <<NEXT
+
+Next:
+  1. Edit $INIT_PROFILE/profile.json (endpoints, outputs, harnesses) and its templates.
+  2. Put your keys in ${XDG_CONFIG_HOME:-~/.config}/agentfiles/secrets.json (mode 600),
+     or set secrets.backend to "bws" and run: agentfiles token set
+  3. agentfiles validate && agentfiles install --dry-run
+  4. agentfiles install && agentfiles secrets && agentfiles status
+NEXT
+}
+
+cmd_validate() { require_python; py validate; }
+
+ensure_profile_hook() {
+  local hook="$P_PROFILE/.git/hooks/pre-commit"
+  [ -d "$P_PROFILE/.git" ] || return 0
+  [ -n "$(git -C "$P_PROFILE" config core.hooksPath 2>/dev/null || true)" ] && return 0
+  [ -e "$hook" ] && return 0
+  if [ "$DRY" = 1 ]; then would "install the secret-scan pre-commit hook in the profile repo"; return 0; fi
+  mkdir -p "$(dirname "$hook")"
+  {
+    printf '#!/bin/sh\n# Installed by agentfiles: block secrets and machine-local files.\n'
+    printf 'hook=%s\n' "'$ENGINE_DIR/hooks/pre-commit'"
+    # shellcheck disable=SC2016  # literal shell code for the hook file
+    printf 'if [ -x "$hook" ]; then exec "$hook" "$@"; fi\n'
+    # shellcheck disable=SC2016
+    printf 'echo "agentfiles pre-commit hook not found at $hook (engine moved?) - commit not checked" >&2\n'
+  } > "$hook"
+  chmod 755 "$hook"
+  out "WROTE:" "$(tildify "$hook") (secret scan)"
+}
+
+cmd_install() {
+  require_python
+  load_plan
+  local i=0 dargs=()
+  [ "$DRY" = 1 ] && dargs+=(--dry-run)
+  hdr "Profile"
+  ok "$(tildify "$P_PROFILE")"
+  ensure_profile_hook
+  [ "$P_SANDBOX" = 1 ] && note "sandbox mode: HOME is not your login home; no launchd/systemd/cron/keychain calls"
+  if [ "$P_BACKEND" = bws ]; then hdr "Tools"; ensure_bws; fi
+
+  hdr "Links"
+  while [ "$i" -lt "${#LINK_SRC[@]}" ]; do
+    if [ "${LINK_OPT[$i]}" = 1 ] && [ ! -e "${LINK_SRC[$i]}" ]; then i=$((i + 1)); continue; fi
+    link_item "${LINK_SRC[$i]}" "${LINK_DST[$i]}"
+    i=$((i + 1))
+  done
+  i=0
+  while [ "$i" -lt "${#LDIR_SRC[@]}" ]; do link_dir_items "${LDIR_SRC[$i]}" "${LDIR_DST[$i]}"; i=$((i + 1)); done
+  if [ "${#DOT_SRC[@]}" -gt 0 ]; then
+    hdr "Dotfiles"
+    i=0
+    while [ "$i" -lt "${#DOT_SRC[@]}" ]; do link_item "${DOT_SRC[$i]}" "${DOT_DST[$i]}"; i=$((i + 1)); done
+  fi
+
+  if [ "${#SEED_SRC[@]}" -gt 0 ]; then
+    hdr "Seeds (copied once, then local)"
+    i=0
+    while [ "$i" -lt "${#SEED_SRC[@]}" ]; do seed_once "${SEED_SRC[$i]}" "${SEED_DST[$i]}"; i=$((i + 1)); done
+  fi
+
+  hdr "Overlays"
+  py openchamber merge ${dargs[@]+"${dargs[@]}"} || warn "OpenChamber overlay merge failed"
+  py hermes merge ${dargs[@]+"${dargs[@]}"} || warn "Hermes overlay merge failed"
+
+  if [ "${#SRC_NAME[@]}" -gt 0 ] || [ -d "$P_DATA/sources" ]; then
+    hdr "Skill sources"
+    sync_sources ensure
+  fi
+
+  hdr "Skills"
+  sync_skills
+
+  hdr "Autosync"
+  sched_apply
+
+  if [ "$QUIET" != 1 ] && [ "$DRY" != 1 ] && [ "${AGENTFILES_FROM_SYNC:-0}" != 1 ]; then
+    printf '\nNext: agentfiles secrets   (then agentfiles status)\n'
+  fi
+  return 0
+}
+
+cmd_secrets() {
+  require_python
+  load_plan
+  if [ "$FORCE" != 1 ] && [ "$DRY" != 1 ] && apps_running; then
+    die "running:$RUNNING. Quit them first (they can overwrite their config on exit), or re-run with --force"
+  fi
+  [ "$P_BACKEND" = bws ] && ensure_bws
+  if [ "$DRY" = 1 ]; then py secrets --dry-run; else py secrets; fi || exit 1
+  [ "$DRY" = 1 ] || printf '\nRestart your agent apps to pick up MCP/provider changes.\n'
+}
+
+cmd_pull() {
+  require_python
+  if [ "$LOGMODE" = 1 ]; then
+    # Resolve the log path without needing a valid profile (the job must log its own failures).
+    local logf
+    logf="$(py plan 2>/dev/null | awk -F '\t' '$1 == "opt" && $2 == "log" { print $3 }')"
+    [ -n "$logf" ] || logf="${XDG_STATE_HOME:-$HOME/.local/state}/$TOOL/pull.log"
+    mkdir -p "$(dirname "$logf")"
+    exec >>"$logf" 2>&1
+  fi
+  export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+  export GIT_TERMINAL_PROMPT=0
+  [ -n "${GIT_SSH_COMMAND:-}" ] || export GIT_SSH_COMMAND="ssh -o BatchMode=yes"
+  load_plan
+  log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+  if [ -e "$P_CFG/sync-paused" ]; then log "paused ($(tildify "$P_CFG/sync-paused") exists)"; return 0; fi
+
+  local changed=0 tmpl_changed=0 before after names branch i=0 err
+  # Static links replaced by an app (atomic writes) silently stop syncing: say so.
+  while [ "$i" -lt "${#LINK_DST[@]}" ]; do
+    if [ -e "${LINK_SRC[$i]}" ] && [ -e "${LINK_DST[$i]}" ] && [ ! -L "${LINK_DST[$i]}" ]; then
+      notify "$(tildify "${LINK_DST[$i]}") is no longer a symlink - inspect it, then run: agentfiles install"
+    fi
+    i=$((i + 1))
+  done
+
+  if git -C "$P_PROFILE" rev-parse --git-dir >/dev/null 2>&1; then
+    PULL_LOCK="$(git -C "$P_PROFILE" rev-parse --absolute-git-dir)/$TOOL-pull.lock.d"
+    if ! mkdir "$PULL_LOCK" 2>/dev/null; then
+      if [ -n "$(find "$PULL_LOCK" -maxdepth 0 -mmin +30 2>/dev/null)" ]; then
+        rmdir "$PULL_LOCK" 2>/dev/null; mkdir "$PULL_LOCK" 2>/dev/null || return 0
+      else log "another pull is running"; return 0; fi
+    fi
+    trap '[ -n "$PULL_LOCK" ] && rmdir "$PULL_LOCK" 2>/dev/null' EXIT
+    local gd; gd="$(git -C "$P_PROFILE" rev-parse --absolute-git-dir)"
+    if [ -d "$gd/rebase-merge" ] || [ -d "$gd/rebase-apply" ] || [ -f "$gd/MERGE_HEAD" ]; then
+      notify "profile repo is mid-rebase/merge - fix it by hand in $(tildify "$P_PROFILE")"; return 1
+    fi
+    branch="$(git -C "$P_PROFILE" symbolic-ref --short -q HEAD || true)"
+    if [ "$branch" != "$P_BRANCH" ]; then
+      log "profile is on branch '${branch:-detached}' (not $P_BRANCH) - not pulling"
+    elif [ -n "$(git -C "$P_PROFILE" status --porcelain)" ]; then
+      log "profile has uncommitted changes - not pulling (commit and push when ready)"
+    elif ! git -C "$P_PROFILE" remote get-url "$P_REMOTE" >/dev/null 2>&1; then
+      log "profile has no remote '$P_REMOTE' - nothing to pull"
+    elif ! git -C "$P_PROFILE" fetch -q "$P_REMOTE" "$P_BRANCH" 2>/dev/null; then
+      log "fetch failed (offline or remote unreachable) - will retry"
+    else
+      before="$(git -C "$P_PROFILE" rev-parse -q --verify HEAD || true)"
+      if [ -n "$before" ] && git -C "$P_PROFILE" merge-base --is-ancestor FETCH_HEAD HEAD 2>/dev/null; then
+        log "profile up to date"
+      elif err="$(git -C "$P_PROFILE" merge --ff-only -q FETCH_HEAD 2>&1)"; then
+        after="$(git -C "$P_PROFILE" rev-parse HEAD)"
+        if [ "$before" != "$after" ]; then
+          changed=1
+          names="$(git -C "$P_PROFILE" diff --name-only "${before:-4b825dc642cb6eb9a060e54bf8d69288fbee4904}" "$after")"
+          log "profile pulled: $(printf '%s' "$names" | tr '\n' ' ')"
+          if grep -qE '^(templates/|profile\.json$)' <<< "$names"; then tmpl_changed=1; fi
+        fi
+      else
+        log "fast-forward failed: $err"
+        notify "profile has local commits that diverge from $P_REMOTE/$P_BRANCH - rebase by hand in $(tildify "$P_PROFILE")"
+      fi
+    fi
+  else
+    log "profile is not a git repository - nothing to pull"
+  fi
+
+  if [ "$P_UPDATE_SOURCES" = 1 ] && [ "${#SRC_NAME[@]}" -gt 0 ]; then
+    QUIET=1 sync_sources pull
+    [ "$SOURCES_CHANGED" = 1 ] && changed=1
+  fi
+
+  if [ "$changed" = 1 ]; then
+    if ! AGENTFILES_FROM_SYNC=1 "$SELF" install --quiet; then
+      notify "agentfiles install failed after a pull - run it by hand"
+    fi
+  fi
+  [ "$tmpl_changed" = 1 ] && notify "profile templates changed - run: agentfiles secrets (with agent apps closed)"
+  log "ok"
+}
+
+cmd_status() {
+  require_python
+  load_plan
+  local i=0 cur n_link=0 n_miss=0 n_broken=0 name
+  printf '%s %s  (engine %s)\n' "$TOOL" "$VERSION" "$(tildify "$ENGINE_DIR")"
+
+  hdr "Profile"
+  ok "$(tildify "$P_PROFILE") (secrets backend: $P_BACKEND)"
+  if git -C "$P_PROFILE" rev-parse --git-dir >/dev/null 2>&1; then
+    local br dirty ahead behind
+    br="$(git -C "$P_PROFILE" symbolic-ref --short -q HEAD || echo detached)"
+    if [ "$br" = "$P_BRANCH" ]; then ok "branch $br"; else warn "profile on branch '$br' (autosync only pulls $P_BRANCH)"; fi
+    dirty="$(git -C "$P_PROFILE" status --porcelain | wc -l | tr -d ' ')"
+    if [ -z "$(git -C "$P_PROFILE" rev-parse -q --verify HEAD 2>/dev/null || true)" ]; then
+      note "profile repo has no commits yet - commit it (and push to a private remote to sync machines)"
+    elif [ "$dirty" = 0 ]; then ok "working tree clean"
+    else warn "$dirty uncommitted change(s) in the profile (autosync skips dirty trees)"; fi
+    if git -C "$P_PROFILE" rev-parse -q --verify "$P_REMOTE/$P_BRANCH" >/dev/null 2>&1; then
+      ahead="$(git -C "$P_PROFILE" rev-list --count "$P_REMOTE/$P_BRANCH..HEAD")"
+      behind="$(git -C "$P_PROFILE" rev-list --count "HEAD..$P_REMOTE/$P_BRANCH")"
+      ok "vs $P_REMOTE/$P_BRANCH (last fetch): $ahead ahead, $behind behind"
+    fi
+    [ -e "$P_PROFILE/.git/hooks/pre-commit" ] || [ -n "$(git -C "$P_PROFILE" config core.hooksPath || true)" ] \
+      || warn "profile repo has no pre-commit secret scan - run: agentfiles install"
+  else
+    note "profile is not a git repository (fine for one machine; use a private repo to sync several)"
+  fi
+
+  hdr "Agents detected"
+  i=0
+  while [ "$i" -lt "${#H_NAME[@]}" ]; do
+    [ "${H_ON[$i]}" = 1 ] && ok "${H_NAME[$i]} ($(tildify "${H_DIR[$i]}"))"
+    i=$((i + 1))
+  done
+
+  hdr "Links"
+  i=0
+  while [ "$i" -lt "${#LINK_SRC[@]}" ]; do
+    if [ "${LINK_OPT[$i]}" = 1 ] && [ ! -e "${LINK_SRC[$i]}" ]; then i=$((i + 1)); continue; fi
+    status_link "${LINK_SRC[$i]}" "${LINK_DST[$i]}"
+    i=$((i + 1))
+  done
+  i=0
+  while [ "$i" -lt "${#LDIR_SRC[@]}" ]; do
+    local item n_ok=0 n_bad=0
+    for item in "${LDIR_SRC[$i]}"/*; do
+      [ -e "$item" ] || continue
+      if [ -L "${LDIR_DST[$i]}/$(basename "$item")" ] && [ "$(readlink "${LDIR_DST[$i]}/$(basename "$item")")" = "$item" ]; then
+        n_ok=$((n_ok + 1)); else n_bad=$((n_bad + 1)); fi
+    done
+    if [ "$n_bad" -gt 0 ]; then warn "$(tildify "${LDIR_DST[$i]}"): $n_ok linked, $n_bad missing - run: agentfiles install"
+    elif [ "$n_ok" -gt 0 ]; then ok "$(tildify "${LDIR_DST[$i]}"): $n_ok item(s) linked"; fi
+    i=$((i + 1))
+  done
+  i=0
+  while [ "$i" -lt "${#DOT_SRC[@]}" ]; do status_link "${DOT_SRC[$i]}" "${DOT_DST[$i]}"; i=$((i + 1)); done
+  i=0
+  while [ "$i" -lt "${#SEED_SRC[@]}" ]; do
+    if [ -e "${SEED_DST[$i]}" ]; then ok "$(tildify "${SEED_DST[$i]}") (local settings)"
+    else warn "$(tildify "${SEED_DST[$i]}") missing - run: agentfiles install"; fi
+    i=$((i + 1))
+  done
+
+  hdr "Skills"
+  compute_skills
+  i=0
+  while [ "$i" -lt "${#SK_NAME[@]}" ]; do
+    cur="$P_HUB/${SK_NAME[$i]}"
+    if [ -L "$cur" ] && [ "$(readlink "$cur")" = "${SK_SRC[$i]}" ]; then n_link=$((n_link + 1)); else n_miss=$((n_miss + 1)); fi
+    i=$((i + 1))
+  done
+  if [ -d "$P_HUB" ]; then
+    for cur in "$P_HUB"/*; do
+      [ -L "$cur" ] && [ ! -e "$cur" ] && is_ours_target "$(readlink "$cur")" && n_broken=$((n_broken + 1))
+    done
+  fi
+  if [ "$n_miss" -gt 0 ] || [ "$n_broken" -gt 0 ]; then
+    warn "hub $(tildify "$P_HUB"): $n_link linked, $n_miss missing, $n_broken broken - run: agentfiles install"
+  else
+    ok "hub $(tildify "$P_HUB"): $n_link skill(s) (Codex, Pi, OpenCode, Antigravity, Hermes)"
+  fi
+  if [ -n "$P_OC_SKILLS" ]; then
+    if [ -L "$P_OC_SKILLS" ] && [ "$(readlink "$P_OC_SKILLS")" = "$P_HUB" ]; then ok "$(tildify "$P_OC_SKILLS") -> hub"
+    else warn "$(tildify "$P_OC_SKILLS") is not linked to the hub - run: agentfiles install"; fi
+  fi
+  if [ -n "$P_CLAUDE_SKILLS" ]; then
+    local c_ok=0 c_bad=0
+    i=0
+    while [ "$i" -lt "${#SK_NAME[@]}" ]; do
+      name="${SK_NAME[$i]}"
+      if ! has_claude_synced_skill "$name"; then
+        if [ -L "$P_CLAUDE_SKILLS/$name" ] && [ "$(readlink "$P_CLAUDE_SKILLS/$name")" = "${SK_SRC[$i]}" ]; then
+          c_ok=$((c_ok + 1)); else c_bad=$((c_bad + 1)); fi
+      fi
+      i=$((i + 1))
+    done
+    if [ "$c_bad" -gt 0 ]; then warn "Claude Code $(tildify "$P_CLAUDE_SKILLS"): $c_ok linked, $c_bad missing - run: agentfiles install"
+    else ok "Claude Code $(tildify "$P_CLAUDE_SKILLS"): $c_ok skill(s)"; fi
+  fi
+  i=0
+  while [ "$i" -lt "${#SK_SHADOW[@]}" ]; do note "shadowed: ${SK_SHADOW[$i]}"; i=$((i + 1)); done
+  local pend
+  pend="$(DRY=1 QUIET=1 scan_adoptable 2>/dev/null | sed -n 's/^WOULD: adopt //p')"
+  if [ -n "$pend" ]; then
+    while IFS= read -r name; do warn "local skill $name not in the profile - run: agentfiles adopt"; done <<EOF
+$pend
+EOF
+  fi
+
+  if [ "${#SRC_NAME[@]}" -gt 0 ]; then
+    hdr "Skill sources"
+    i=0
+    while [ "$i" -lt "${#SRC_NAME[@]}" ]; do
+      local d="${SRC_DEST[$i]}"
+      if [ -d "$d/.git" ]; then
+        if [ -n "$(git -C "$d" status --porcelain 2>/dev/null)" ]; then warn "${SRC_NAME[$i]}: local changes in $(tildify "$d")"
+        else ok "${SRC_NAME[$i]}: ${SRC_REF[$i]} @ $(git -C "$d" rev-parse --short=12 HEAD 2>/dev/null) (${SRC_UPD[$i]})"; fi
+      else
+        warn "${SRC_NAME[$i]}: not cloned yet - run: agentfiles install"
+      fi
+      i=$((i + 1))
+    done
+  fi
+
+  hdr "Overlays"
+  py openchamber status || WARNS=$((WARNS + 1))
+  py hermes status || WARNS=$((WARNS + 1))
+
+  hdr "Secrets"
+  py status-outputs || WARNS=$((WARNS + 1))
+
+  hdr "Autosync"
+  if [ "$P_SANDBOX" = 1 ]; then ok "sandbox HOME (autosync jobs are never installed here)"; else sched_status; fi
+
+  hdr "Environment"
+  ok "python $("$PYTHON" -I -B -c 'import platform; print(platform.python_version())') ($PYTHON), bash $BASH_VERSION"
+  if harness_on opencode && [ -n "$P_CLAUDE_SKILLS" ]; then
+    if [ "${OPENCODE_DISABLE_CLAUDE_CODE_SKILLS:-}" = 1 ]; then ok "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1"
+    else note "set OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1 in your shell so OpenCode does not load skills twice (see dotfiles/env.sh)"; fi
+  fi
+
+  if [ "$CHECK" = 1 ] && [ "$WARNS" -gt 0 ]; then
+    printf '\n%s warning(s)\n' "$WARNS"
+    exit 1
+  fi
+  return 0
+}
+
+status_link() {
+  local src="$1" dst="$2"
+  if [ -L "$dst" ] && [ "$(readlink "$dst")" = "$src" ]; then ok "$(tildify "$dst")"
+  elif [ -L "$dst" ]; then warn "$(tildify "$dst") points to $(tildify "$(readlink "$dst")"), not the profile"
+  elif [ -e "$dst" ]; then warn "$(tildify "$dst") is a regular file (an app may have replaced the link) - inspect it, then run: agentfiles install"
+  else warn "$(tildify "$dst") missing - run: agentfiles install"; fi
+}
+
+scan_adoptable() {  # moves (or, with DRY=1, lists) skills created inside agent folders into the profile
+  local dest="${SKS_ROOT[0]}" d e n kb found_git adopted=0
+  for d in "$P_HUB" "${P_CLAUDE_SKILLS:-$HOME/.claude/skills}" "$HOME/.gemini/config/skills" "$HOME/.hermes/skills" \
+           "$HOME/.codex/skills" "$HOME/.pi/agent/skills" "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills"; do
+    { [ -d "$d" ] && [ ! -L "$d" ]; } || continue
+    for e in "$d"/*; do
+      { [ -d "$e" ] && [ ! -L "$e" ]; } || continue
+      n="$(basename "$e")"
+      case "$n" in .*|synced|*.agentfiles-bak.*) continue ;; esac
+      [ -f "$e/SKILL.md" ] || continue
+      [ -e "$e/.no-sync" ] && continue
+      if [ "$d" = "$HOME/.hermes/skills" ]; then
+        grep -qF "$n:" "$d/.bundled_manifest" 2>/dev/null && continue
+        grep -qF "\"$n\"" "$d/.hub/lock.json" 2>/dev/null && continue
+      fi
+      if has_claude_synced_skill "$n"; then continue; fi
+      if [ -e "$dest/$n" ]; then
+        warn "skill '$n' exists in both $(tildify "$d") and the profile - not touched; merge by hand"; continue
+      fi
+      found_git="$(find "$e" -maxdepth 3 -name .git -print 2>/dev/null | head -n 1)"
+      if [ -n "$found_git" ]; then warn "skill '$n' in $(tildify "$d") is its own git checkout - skipped (add .no-sync to silence)"; continue; fi
+      kb="$(du -sk "$e" 2>/dev/null | awk '{print $1}')"
+      if [ "${kb:-0}" -gt 51200 ]; then warn "skill '$n' in $(tildify "$d") is $((kb / 1024)) MB - skipped (add .no-sync to silence)"; continue; fi
+      if [ "$DRY" = 1 ]; then would "adopt $n from $(tildify "$d")"; continue; fi
+      mkdir -p "$dest"
+      mv "$e" "$dest/$n" || { warn "could not move $(tildify "$e")"; continue; }
+      adopted=$((adopted + 1))
+      out "ADOPT:" "skill '$n' from $(tildify "$d") -> $(tildify "$dest/$n")"
+    done
+  done
+  ADOPTED="$adopted"
+}
+
+ADOPTED=0
+cmd_adopt() {
+  require_python
+  load_plan
+  scan_adoptable
+  if [ "$DRY" = 1 ]; then return 0; fi
+  if [ "$ADOPTED" -gt 0 ]; then
+    QUIET=1 sync_skills
+    printf '\nAdopted %s skill(s). Review, then commit and push the profile:\n  cd %s && git add skills && git commit && git push\n' \
+      "$ADOPTED" "$(tildify "$P_PROFILE")"
+  else
+    ok "no new local skills to adopt"
+  fi
+}
+
+cmd_capture() {
+  require_python
+  load_plan
+  local f src dst sub entry name
+  hdr "OpenChamber (experimental)"
+  if [ "$DRY" = 1 ]; then py openchamber capture --dry-run; else py openchamber capture; fi
+  hdr "OpenCode-only settings"
+  if ! harness_on opencode; then out "SKIP:" "OpenCode not detected here"; return 0; fi
+  local oc_dir="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+  for f in cli.json tui.json; do
+    dst="$oc_dir/$f"; src="$P_CAPTURE_OC/$f"
+    { [ -f "$dst" ] && [ ! -L "$dst" ]; } || continue
+    if ! "$PYTHON" -I -B -c 'import json,sys; json.load(open(sys.argv[1]))' "$dst" 2>/dev/null; then
+      warn "$(tildify "$dst") is not valid JSON - skipped"; continue
+    fi
+    if [ "$DRY" = 1 ]; then would "capture $(tildify "$dst") -> $(tildify "$src") and link it"; continue; fi
+    mkdir -p "$P_CAPTURE_OC"
+    cp "$dst" "$src"
+    mv "$dst" "$dst$BAK_SUFFIX"
+    manifest_add bak "$dst" "$dst$BAK_SUFFIX"
+    ln -s "$src" "$dst"
+    manifest_add link "$dst" "$src"
+    out "CAPTURE:" "$(tildify "$dst") -> $(tildify "$src") (linked; add it to links.files if it is not listed)"
+  done
+  for sub in agents commands; do
+    if [ ! -d "$oc_dir/$sub" ] || [ -L "$oc_dir/$sub" ]; then continue; fi
+    for entry in "$oc_dir/$sub"/*; do
+      { [ -e "$entry" ] && [ ! -L "$entry" ]; } || continue
+      name="$(basename "$entry")"
+      case "$name" in .*|*.agentfiles-bak.*) continue ;; esac
+      [ -d "$entry" ] && [ -e "$entry/.no-sync" ] && continue
+      src="$P_CAPTURE_OC/$sub/$name"
+      if [ -e "$src" ]; then warn "$(tildify "$entry") already exists in the profile - merge by hand"; continue; fi
+      if [ "$DRY" = 1 ]; then would "capture $(tildify "$entry") -> $(tildify "$src")"; continue; fi
+      mkdir -p "$P_CAPTURE_OC/$sub"
+      mv "$entry" "$src"
+      ln -s "$src" "$entry"
+      manifest_add link "$entry" "$src"
+      out "CAPTURE:" "$(tildify "$entry") -> $(tildify "$src") (linked)"
+    done
+  done
+  [ "$DRY" = 1 ] || printf '\nReview with: cd %s && git status && git diff   (then commit and push)\n' "$(tildify "$P_PROFILE")"
+}
+
+cmd_uninstall() {
+  require_python
+  local info kind a cfg="" state="" data="" sandbox=0 os=""
+  info="$(py info)" || exit 1
+  while IFS=$'\t' read -r kind a; do
+    case "$kind" in cfg_dir) cfg="$a" ;; state_dir) state="$a" ;; data_dir) data="$a" ;; sandbox) sandbox="$a" ;; os) os="$a" ;; esac
+  done <<EOF
+$info
+EOF
+  P_STATE="$state"; P_CFG="$cfg"; P_DATA="$data"; P_SANDBOX="$sandbox"; P_OS="$os"
+  local man="$state/manifest.tsv" seen=$'\n' lines=() n dst src bak k
+  hdr "Links"
+  if [ -f "$man" ]; then
+    while IFS= read -r a; do lines+=("$a"); done < "$man"
+    n=${#lines[@]}
+    while [ "$n" -gt 0 ]; do
+      n=$((n - 1))
+      IFS=$'\t' read -r kind dst src <<EOF
+${lines[$n]}
+EOF
+      [ "$kind" = link ] || continue
+      case "$seen" in *$'\n'"$dst"$'\n'*) continue ;; esac
+      seen="$seen$dst"$'\n'
+      if [ -L "$dst" ] && [ "$(readlink "$dst")" = "$src" ]; then
+        if [ "$DRY" = 1 ]; then would "remove link $(tildify "$dst")"; else rm "$dst"; out "UNLINK:" "$(tildify "$dst")"; fi
+      fi
+      # restore the newest backup taken for this path, if the path is now free
+      bak=""
+      k=0
+      while [ "$k" -lt "${#lines[@]}" ]; do
+        case "${lines[$k]}" in "bak"$'\t'"$dst"$'\t'*) bak="${lines[$k]##*$'\t'}" ;; esac
+        k=$((k + 1))
+      done
+      if [ -n "$bak" ] && { [ -e "$bak" ] || [ -L "$bak" ]; } && { [ "$DRY" = 1 ] || { [ ! -e "$dst" ] && [ ! -L "$dst" ]; }; }; then
+        if [ "$DRY" = 1 ]; then would "restore $(tildify "$dst") from $(tildify "$bak")"
+        else mv "$bak" "$dst"; out "RESTORE:" "$(tildify "$dst") <- $(tildify "$bak")"; fi
+      fi
+    done
+    [ "$DRY" = 1 ] || mv "$man" "$man.uninstalled.$TS"
+  else
+    ok "nothing recorded in $(tildify "$man")"
+  fi
+  hdr "Autosync"
+  if [ "$sandbox" = 1 ]; then out "SKIP:" "sandbox HOME"; else sched_remove; fi
+  if [ "$PURGE_SECRETS" = 1 ]; then
+    hdr "Secrets"
+    if [ "$DRY" = 1 ]; then py uninstall-outputs --dry-run; else py uninstall-outputs; fi
+  fi
+  if [ "$PURGE_SOURCES" = 1 ] && [ -d "$data/sources" ]; then
+    hdr "Skill sources"
+    if [ "$DRY" = 1 ]; then would "delete $(tildify "$data/sources")"; else rm -rf "$data/sources"; out "REMOVED:" "$(tildify "$data/sources")"; fi
+  fi
+  printf '\nKept: your profile, %s (config, secrets file) and seeded app settings.\n' "$(tildify "$cfg")"
+  [ "$PURGE_SECRETS" = 1 ] || printf 'Rendered secrets were left in place; add --purge-secrets to remove them.\n'
+}
+
+cmd_token() {
+  require_python
+  local sub="${TOKEN_SUB:-}" tok svc user tokfile
+  [ "$sub" = set ] || die "usage: agentfiles token set [--file]"
+  load_plan
+  svc="$P_TOKEN_SERVICE"; user="$P_USER"; tokfile="$P_CFG/bws-token"
+  if [ -t 0 ]; then
+    printf 'Bitwarden Secrets Manager access token (input hidden): ' >&2
+    IFS= read -rs tok; printf '\n' >&2
+  else
+    IFS= read -r tok
+  fi
+  [ -n "$tok" ] || die "no token given"
+  case "$tok" in *[!A-Za-z0-9._:+/=-]*) die "that does not look like a bws access token" ;; esac
+  if [ "$TOKEN_FILE" = 1 ] || [ "$P_SANDBOX" = 1 ]; then
+    mkdir -p "$P_CFG"; chmod 700 "$P_CFG"
+    ( umask 077; printf '%s\n' "$tok" > "$tokfile" )
+    out "WROTE:" "$(tildify "$tokfile") (0600)"
+  elif [ "$P_OS" = darwin ] && command -v security >/dev/null 2>&1; then
+    # Fed to `security -i` on stdin so the token never appears in any process argument list.
+    if printf 'add-generic-password -U -a "%s" -s "%s" -w "%s"\n' "$user" "$svc" "$tok" | security -i >/dev/null 2>&1; then
+      out "WROTE:" "Keychain item '$svc' (account $user)"
+    else
+      die "could not store the token in the Keychain"
+    fi
+  elif command -v secret-tool >/dev/null 2>&1; then
+    printf '%s' "$tok" | secret-tool store --label="agentfiles bws token" service "$svc" account "$user" \
+      || die "secret-tool could not store the token (is the keyring unlocked?) - retry with --file"
+    out "WROTE:" "secret service item service=$svc account=$user"
+  else
+    mkdir -p "$P_CFG"; chmod 700 "$P_CFG"
+    ( umask 077; printf '%s\n' "$tok" > "$tokfile" )
+    out "WROTE:" "$(tildify "$tokfile") (0600; no Keychain or secret-tool here)"
+  fi
+  unset tok
+}
+
+cmd_version() {
+  local rev=""
+  if [ -d "$ENGINE_DIR/.git" ]; then rev="$(git -C "$ENGINE_DIR" describe --always --dirty 2>/dev/null || true)"; fi
+  printf '%s %s%s\n' "$TOOL" "$VERSION" "${rev:+ ($rev)}"
+}
+
+# ---------------------------------------------------------------- main
+DRY=0; FORCE=0; QUIET=0; CHECK=0; LOGMODE=0; PURGE_SECRETS=0; PURGE_SOURCES=0; TOKEN_FILE=0; PULL_LOCK=""
+INIT_PROFILE=""; TOKEN_SUB=""
+
+main() {
+  local cmd="" arg
+  while [ "$#" -gt 0 ]; do
+    arg="$1"; shift
+    case "$arg" in
+      -h|--help|help) usage; return 0 ;;
+      -V|--version) cmd_version; return 0 ;;
+      --dry-run) DRY=1 ;;
+      --force) FORCE=1; export AGENTFILES_FORCE=1 ;;
+      --quiet|-q) QUIET=1 ;;
+      --check) CHECK=1 ;;
+      --log) LOGMODE=1 ;;
+      --no-autosync) export AGENTFILES_AUTOSYNC=0 ;;
+      --with-dotfiles) export AGENTFILES_WITH_DOTFILES=1 ;;
+      --purge-secrets) PURGE_SECRETS=1 ;;
+      --purge-sources) PURGE_SOURCES=1 ;;
+      --file) TOKEN_FILE=1 ;;
+      --profile) [ "$#" -gt 0 ] || die "--profile needs a directory"; INIT_PROFILE="$1"; shift ;;
+      --profile=*) INIT_PROFILE="${arg#--profile=}" ;;
+      -*) printf 'agentfiles: unknown option %s\n\n' "$arg" >&2; usage >&2; return 2 ;;
+      *)
+        if [ -z "$cmd" ]; then cmd="$arg"
+        elif [ "$cmd" = token ] && [ -z "$TOKEN_SUB" ]; then TOKEN_SUB="$arg"
+        else printf 'agentfiles: unexpected argument %s\n' "$arg" >&2; return 2; fi ;;
+    esac
+  done
+  case "$cmd" in
+    "") usage; return 0 ;;
+    init) cmd_init ;;
+    validate) cmd_validate ;;
+    install) cmd_install ;;
+    secrets) cmd_secrets ;;
+    setup) cmd_install && cmd_secrets ;;
+    status) cmd_status ;;
+    pull) cmd_pull ;;
+    adopt) cmd_adopt ;;
+    capture) cmd_capture ;;
+    uninstall) cmd_uninstall ;;
+    token) cmd_token ;;
+    version) cmd_version ;;
+    *) printf 'agentfiles: unknown command %s\n\n' "$cmd" >&2; usage >&2; return 2 ;;
+  esac
+}
+
+main "$@"

@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# agentfiles pre-commit hook for PROFILE repositories (installed by `agentfiles init` / `install`).
+# Blocks commits that contain secret files, rendered configs, token-shaped strings, or the
+# actual secret values on this machine. Bypass only if you are sure: git commit --no-verify
+set -uo pipefail
+
+_self="${BASH_SOURCE[0]}"
+while [ -L "$_self" ]; do
+  _dir="$(cd -P "$(dirname "$_self")" && pwd)"
+  _self="$(readlink "$_self")"
+  case "$_self" in /*) ;; *) _self="$_dir/$_self" ;; esac
+done
+ENGINE_DIR="$(cd -P "$(dirname "$_self")/.." && pwd)"
+LIB="$ENGINE_DIR/lib/agentfiles.py"
+PY="$(command -v python3 || true)"
+
+fail=0
+staged="$(git diff --cached --name-only --diff-filter=ACMR)"
+[ -n "$staged" ] || exit 0
+
+# 1) Files that must never be committed (secrets, rendered output, backups, key material).
+while IFS= read -r f; do
+  base="${f##*/}"
+  case "$base" in
+    *.example.json|*.tmpl|*.overlay.json|*.overlay.yaml) continue ;;
+  esac
+  case "$base" in
+    *.key|*.pem|*.p12|*.pfx|*.kdbx|*.env|.env.*|secrets.json|bws-token|auth.json|service.json|\
+    id_rsa|id_rsa.*|id_ecdsa|id_ecdsa.*|id_ed25519|id_ed25519.*|.netrc|*.agentfiles-bak.*)
+      echo "BLOCKED file: $f (secret or machine-local file; secrets belong in your secrets backend)"
+      fail=1 ;;
+  esac
+done <<EOF
+$staged
+EOF
+
+# 1b) OpenChamber overlays must not carry machine-local or secret keys.
+if [ -n "$PY" ] && [ -f "$LIB" ]; then
+  while IFS= read -r f; do
+    kind=""
+    case "$f" in
+      *openchamber*preferences*.overlay.json) kind=preferences ;;
+      *openchamber*settings*.overlay.json) kind=settings ;;
+    esac
+    [ -n "$kind" ] || continue
+    if ! msg="$(git show ":$f" | "$PY" -I -B "$LIB" lint-overlay --kind "$kind")"; then
+      echo "BLOCKED $f: $msg"
+      fail=1
+    fi
+  done <<EOF
+$staged
+EOF
+fi
+
+# 2) Token-shaped strings in added lines.
+added="$(git diff --cached -U0 --no-color --diff-filter=ACMR -- . \
+          ':(exclude)hooks/pre-commit' ':(exclude).githooks/*' ':(exclude)tools/publish-gate.sh' \
+        | grep -E '^\+' | grep -vE '^\+\+\+ ' || true)"
+patterns=(
+  'sk-[A-Za-z0-9_-]{20,}'
+  'Bearer [A-Za-z0-9._~+/=-]{20,}'
+  'gh[pousr]_[A-Za-z0-9]{30,}'
+  'github_pat_[A-Za-z0-9_]{30,}'
+  'glpat-[A-Za-z0-9_-]{20,}'
+  'glsa_[A-Za-z0-9_]{20,}'
+  'xox[abprs]-[A-Za-z0-9-]{10,}'
+  'AKIA[0-9A-Z]{16}'
+  'AIza[0-9A-Za-z_-]{35}'
+  'hf_[A-Za-z0-9]{30,}'
+  'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}'
+  '0\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.'
+  '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+)
+if [ -n "$added" ]; then
+  for re in "${patterns[@]}"; do
+    if hits="$(printf '%s\n' "$added" | grep -nE -- "$re")"; then
+      echo "BLOCKED content matching /$re/:"
+      printf '%s\n' "$hits" | sed -E 's/([A-Za-z0-9_-]{6})[A-Za-z0-9._~+\/=-]{8,}/\1...[redacted]/g' | head -5
+      fail=1
+    fi
+  done
+fi
+
+# 3) The real secret values on this machine (file-backend values and rendered key files).
+if [ -n "$added" ] && [ -n "$PY" ] && [ -f "$LIB" ]; then
+  printf '%s\n' "$added" | "$PY" -I -B "$LIB" scan-live >/dev/null 2>&1
+  if [ "$?" -eq 1 ]; then
+    echo "BLOCKED: staged changes contain one of your actual secret values"
+    fail=1
+  fi
+fi
+
+if [ "$fail" -ne 0 ]; then
+  echo ""
+  echo "pre-commit: commit aborted. Keep values in your secrets backend and reference them as"
+  echo "{{SECRET:NAME}} / {{ENDPOINT:id.key}} in templates."
+  exit 1
+fi
+exit 0

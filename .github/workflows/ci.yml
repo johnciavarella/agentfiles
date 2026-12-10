@@ -1,0 +1,100 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install shellcheck (and bash 5 on macOS)
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install shellcheck bash
+          else
+            sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          fi
+      - name: shellcheck
+        run: shellcheck agentfiles hooks/pre-commit tools/publish-gate.sh tests/e2e/run.sh .githooks/pre-commit .githooks/pre-push
+      - name: Unit tests
+        run: python3 -B -m unittest discover -s tests/unit -v
+      - name: End-to-end tests (bash on PATH)
+        run: tests/e2e/run.sh
+      - name: End-to-end tests (/bin/bash; 3.2 on macOS)
+        run: AGENTFILES_TEST_BASH=/bin/bash tests/e2e/run.sh
+      - name: Tests with the macOS system Python (/usr/bin/python3)
+        if: runner.os == 'macOS'
+        run: |
+          /usr/bin/python3 -V
+          /usr/bin/python3 -B -m unittest discover -s tests/unit
+          AGENTFILES_PYTHON=/usr/bin/python3 AGENTFILES_TEST_BASH=/bin/bash tests/e2e/run.sh
+      - name: Lint generated autosync files
+        run: |
+          set -eu
+          out="$RUNNER_TEMP/sched"
+          mkdir -p "$out"
+          for k in launchd systemd-service systemd-timer cron; do
+            python3 -I -B lib/agentfiles.py sched-render "$k" --label io.example.agentfiles.pull --interval 15 \
+              --program "$PWD/agentfiles" --bash /bin/bash --log "$out/pull.log" > "$out/$k"
+          done
+          if [ "$RUNNER_OS" = macOS ]; then
+            plutil -lint "$out/launchd"
+          else
+            cp "$out/systemd-service" "$out/agentfiles-pull.service"
+            cp "$out/systemd-timer" "$out/agentfiles-pull.timer"
+            systemd-analyze verify "$out/agentfiles-pull.service" "$out/agentfiles-pull.timer"
+          fi
+
+  python39:
+    name: test (python 3.9)
+    # Python 3.9 is the supported floor; setup-python has no 3.9 build for newer images.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.9"
+      - name: Unit tests
+        run: python -B -m unittest discover -s tests/unit -v
+      - name: End-to-end tests
+        run: AGENTFILES_PYTHON="$(command -v python)" tests/e2e/run.sh
+
+  gitleaks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks (checksum-pinned)
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o gitleaks.tgz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tgz" | sha256sum -c -
+          tar -xzf gitleaks.tgz gitleaks
+      - name: Scan history
+        run: |
+          "$RUNNER_TEMP/gitleaks" git --redact --no-banner -v .
+      - name: Scan working tree
+        run: |
+          "$RUNNER_TEMP/gitleaks" dir --redact --no-banner -v .
